@@ -551,7 +551,7 @@ function viewAssets(){
     return '<button class="row" data-edit="'+esc(a.id)+'"><span class="t">'+esc(a.name||ASSET_LABEL[a.type])+(a.sample?' <span class="chip brass">نمونه</span>':'')+'</span><span class="amt num">'+money(a.value)+'</span><span class="meta">'+esc(meta)+'</span><span class="side"><span class="chip num">٪'+fa(tot?Math.round((+a.value||0)/tot*100):0)+'</span></span></button>';
   }).join("")+'</div>';
   h+='</section>'+allocation();
-  h+='<div class="btn-row"><button class="btn" data-act="csv">خروجی اکسل از همه‌چیز</button>'+(live().some(function(i){return i.sample})?'<button class="btn danger" data-act="clear-sample">پاک کردن داده‌های نمونه</button>':'')+'</div>';
+  h+='<div class="btn-row"><button class="btn primary" data-act="range-export">خروجی بازه زمانی</button><button class="btn" data-act="csv">خروجی اکسل از همه‌چیز</button>'+(live().some(function(i){return i.sample})?'<button class="btn danger" data-act="clear-sample">پاک کردن داده‌های نمونه</button>':'')+'</div>';
   return h+backupBox();
 }
 function backupBox(){
@@ -669,6 +669,67 @@ function growthSection(today){
 }
 /* ---------- end growth ---------- */
 
+/* ---------- range export ---------- */
+function snapAtOrBefore(date){var l=snapshots().filter(function(s){return s.date<=date});return l.length?l[l.length-1]:null}
+function rangePreset(kind,today){
+  today=today||todayIso();var j=jFromIso(today);
+  if(kind==="d7")return {from:addDaysIso(today,-6),to:today};
+  if(kind==="d30")return {from:addDaysIso(today,-29),to:today};
+  if(kind==="thisMonth")return {from:isoFromJ(j[0],j[1],1),to:today};
+  if(kind==="lastMonth"){var y=j[1]===1?j[0]-1:j[0],m=j[1]===1?12:j[1]-1;return {from:isoFromJ(y,m,1),to:isoFromJ(y,m,jMonthLen(y,m))};}
+  if(kind==="thisYear")return {from:isoFromJ(j[0],1,1),to:today};
+  return {from:today,to:today};
+}
+function rangeReport(from,to){
+  if(from>to){var x=from;from=to;to=x;}
+  var inR=function(d){return d&&d>=from&&d<=to},conf=projectLedger().conflicts.map(function(c){return c.id});
+  var txs=ledgerRows().filter(function(t){return !t.cancelled&&inR(t.date)}).sort(function(a,b){return a.date.localeCompare(b.date)});
+  var f={income:0,expense:0,fee:0,transfer:0,lend:0,borrow:0,collect:0,repay:0,chequeIn:0,chequeOut:0};
+  txs.forEach(function(t){if(conf.indexOf(t.id)>=0)return;f.fee+=+t.fee||0;if(f[t.op]!=null)f[t.op]+=+t.amount;});
+  var cheques=all("cheque").filter(function(c){return inR(c.due)||inR(c.settledDate)}).sort(function(a,b){return a.due.localeCompare(b.due)});
+  var s0=snapAtOrBefore(addDaysIso(from,-1))||snapAtOrBefore(from),s1=snapAtOrBefore(to);
+  if(to>=todayIso())s1={date:todayIso(),net:totals().net};
+  return {from:from,to:to,transactions:txs,conflicts:conf,flow:f,cheques:cheques,startSnap:s0,endSnap:s1,change:(s0&&s1)?s1.net-s0.net:null,
+    snaps:snapshots().filter(function(s){return inR(s.date)})};
+}
+function csvCell(v){v=String(v==null?"":v);if(/^[=+@\-]/.test(v)&&isNaN(Number(v)))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'}
+function rangeCsv(from,to){
+  var r=rangeReport(from,to),rows=[],f=r.flow,p=function(a){rows.push(a)};
+  p(["گزارش دفتر سرمایه","از "+faDate(r.from),"تا "+faDate(r.to)]);p([]);
+  p(["خلاصه"]);
+  p(["خالص دارایی ابتدای بازه",r.startSnap?r.startSnap.net:"سابقه ثبت نشده",r.startSnap?faDate(r.startSnap.date):""]);
+  p(["خالص دارایی انتهای بازه",r.endSnap?r.endSnap.net:"سابقه ثبت نشده",r.endSnap?faDate(r.endSnap.date):""]);
+  p(["تغییر خالص دارایی",r.change==null?"":r.change]);
+  p(["درآمد",f.income]);p(["هزینه",f.expense]);p(["کارمزد",f.fee]);p(["خالص درآمد منهای هزینه",f.income-f.expense-f.fee]);
+  p(["انتقال بین حساب‌های خودم",f.transfer]);p(["قرض داده",f.lend]);p(["قرض گرفته",f.borrow]);p(["طلب وصول‌شده",f.collect]);p(["بدهی پرداخت‌شده",f.repay]);
+  p(["وصول چک",f.chequeIn]);p(["پرداخت چک",f.chequeOut]);p([]);
+  p(["تراکنش‌ها"]);p(["تاریخ","نوع","از حساب","به حساب","طرف حساب","بابت","مبلغ (تومان)","کارمزد","یادداشت","وضعیت"]);
+  r.transactions.forEach(function(t){p([faDate(t.date),txLabel(t),t.from?accountName(t.from):"",t.to?accountName(t.to):"",t.party,t.purpose,t.amount,t.fee||0,t.note,r.conflicts.indexOf(t.id)>=0?"نیاز به بررسی":"ثبت‌شده"])});
+  if(!r.transactions.length)p(["تراکنشی در این بازه ثبت نشده"]);p([]);
+  p(["چک‌ها (سررسید یا پاس‌شده در بازه)"]);p(["سررسید","جهت","طرف حساب","مبلغ (تومان)","وضعیت","بانک","شماره","حساب","منتقل به","یادداشت"]);
+  r.cheques.forEach(function(c){p([faDate(c.due),c.dir==="in"?"دریافتی":"صادره",c.party,c.amount,STATUS[c.status]?STATUS[c.status][0]:"",c.bank,c.number,c.settlementAccount?accountName(c.settlementAccount):"",c.transferTo,c.note])});
+  if(!r.cheques.length)p(["چکی در این بازه نیست"]);p([]);
+  p(["حساب‌ها و دارایی‌ها (موجودی فعلی)"]);p(["عنوان","نوع","موجودی / ارزش (تومان)"]);
+  all("asset").forEach(function(a){p([a.name||ASSET_LABEL[a.type],ASSET_LABEL[a.type]||"",a.value])});p([]);
+  p(["طلب و بدهی (مانده فعلی)"]);p(["طرف","نوع","مانده (تومان)","موعد"]);
+  all("loan").forEach(function(l){p([l.party,l.dir==="owed"?"طلب":"بدهی",l.amount,l.due?faDate(l.due):""])});p([]);
+  p(["خالص دارایی روزانه در بازه"]);p(["تاریخ","خالص دارایی (تومان)"]);
+  r.snaps.forEach(function(s){p([faDate(s.date),s.net])});
+  return "\ufeff"+rows.map(function(a){return a.map(csvCell).join(",")}).join("\r\n");
+}
+function exportSheetHtml(d){
+  var pre=[["d7","۷ روز اخیر"],["d30","۳۰ روز اخیر"],["thisMonth","این ماه"],["lastMonth","ماه قبل"],["thisYear","امسال"]];
+  var r=rangeReport(d.from,d.to);
+  return '<div class="btn-row">'+pre.map(function(x){return '<button type="button" class="btn" data-preset="'+x[0]+'">'+x[1]+'</button>'}).join("")+'</div>'+
+    dateField("from","از تاریخ",d.from)+dateField("to","تا تاریخ",d.to)+
+    '<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:4px"><b>پیش‌نمایش</b>'+
+    '<div class="note">'+fa(r.transactions.length)+' تراکنش · '+fa(r.cheques.length)+' چک</div>'+
+    '<div class="note">درآمد: '+esc(shortMoney(r.flow.income))+' · هزینه و کارمزد: '+esc(shortMoney(r.flow.expense+r.flow.fee))+'</div>'+
+    '<div class="note">تغییر خالص دارایی: '+(r.change==null?'سابقه کافی نیست':esc(signedShort(r.change)))+'</div></div>'+
+    '<div class="note">خروجی شامل خلاصه، همه تراکنش‌ها، چک‌ها، موجودی حساب‌ها، طلب و بدهی و روند خالص دارایی است و در اکسل باز می‌شود.</div>';
+}
+/* ---------- end range export ---------- */
+
 /* ---------- money UI ---------- */
 var moneyFilters={search:"",month:"",account:"",op:""};
 function selectField(id,label,options,value,placeholder){
@@ -707,7 +768,7 @@ function viewMoney(){
   ledgerRows().forEach(function(t){var k=moneyDateKey(t.date);months[k]=1});var j=jFromIso(todayIso());months[j[0]+"-"+pad(j[1])]=1;
   var h='<section class="section"><div class="section-head"><h2>حساب‌ها و محل پول</h2><span class="sub num">'+money(total)+' تومان</span></div><div class="note">حساب‌های اینجا همان دارایی‌های تو هستند، نه دارایی اضافه. انتقال بین حساب‌های خودت فقط محل پول را عوض می‌کند.</div><div class="btn-row"><button class="btn primary" data-act="new-account">+ حساب یا محل پول</button><button class="btn brass" data-new="transaction">ثبت جابه‌جایی</button></div>';
   h+=accounts.length?'<div class="list">'+accounts.map(function(a){return '<button class="row" data-edit="'+esc(a.id)+'"><span class="t">'+esc(a.name||ASSET_LABEL[a.type])+'</span><span class="amt num '+(a.value<0?'out':'')+'">'+money(a.value)+'</span><span class="meta">'+esc(ASSET_LABEL[a.type])+' · موجودی فعلی</span></button>'}).join("")+'</div>':'<div class="card empty"><b>پولت کجاست؟</b><span>حساب بانکی، پول نقد یا محل دلخواهت را با موجودی اولیه اضافه کن.</span></div>';
-  h+='</section><section class="section"><div class="section-head"><h2>گزارش و جست‌وجو</h2><button class="btn" data-act="money-csv">خروجی گردش پول</button></div><div class="card money-filters">'+field("money-search","جست‌وجوی شخص یا بابت","search",moneyFilters.search)+'<div class="two">'+selectField("money-month","ماه شمسی",Object.keys(months).sort().reverse().map(function(k){var p=k.split("-");return [k,MONTHS[+p[1]-1]+" "+fa(+p[0])]}),moneyFilters.month,"همه ماه‌ها")+selectField("money-account","حساب",accountRecords().map(function(a){return [a.id,a.name||ASSET_LABEL[a.type]]}),moneyFilters.account,"همه حساب‌ها")+'</div>'+selectField("money-op","نوع",Object.keys(TX_TYPES).map(function(k){return [k,TX_TYPES[k]]}).concat([["chequeIn","وصول چک"],["chequeOut","پرداخت چک"]]),moneyFilters.op,"همه انواع")+'</div><div id="money-history" class="section">'+moneyHistoryHtml()+'</div></section>';
+  h+='</section><section class="section"><div class="section-head"><h2>گزارش و جست‌وجو</h2><span class="btn-row"><button class="btn primary" data-act="range-export">خروجی بازه زمانی</button><button class="btn" data-act="money-csv">خروجی گردش پول</button></span></div><div class="card money-filters">'+field("money-search","جست‌وجوی شخص یا بابت","search",moneyFilters.search)+'<div class="two">'+selectField("money-month","ماه شمسی",Object.keys(months).sort().reverse().map(function(k){var p=k.split("-");return [k,MONTHS[+p[1]-1]+" "+fa(+p[0])]}),moneyFilters.month,"همه ماه‌ها")+selectField("money-account","حساب",accountRecords().map(function(a){return [a.id,a.name||ASSET_LABEL[a.type]]}),moneyFilters.account,"همه حساب‌ها")+'</div>'+selectField("money-op","نوع",Object.keys(TX_TYPES).map(function(k){return [k,TX_TYPES[k]]}).concat([["chequeIn","وصول چک"],["chequeOut","پرداخت چک"]]),moneyFilters.op,"همه انواع")+'</div><div id="money-history" class="section">'+moneyHistoryHtml()+'</div></section>';
   return h;
 }
 function refreshMoneyHistory(){var el=document.getElementById("money-history");if(el)el.innerHTML=moneyHistoryHtml()}
@@ -729,6 +790,7 @@ function openSheet(kind,item){
   else if(kind==="cheque"){draft={kind:"cheque",dir:"in",status:"pending",due:todayIso()};}
   else if(kind==="asset"){draft={kind:"asset",type:"cash"};}
   else if(kind==="account"){draft={kind:"asset",type:"bank",isAccount:true,value:0};}
+  else if(kind==="export"){var pr=rangePreset("thisMonth");draft={kind:"export",from:pr.from,to:pr.to};}
   else if(kind==="snapshot"){draft={kind:"snapshot",date:addDaysIso(todayIso(),-30),manual:true};}
   else if(kind==="transaction"){draft={kind:"transaction",op:"transfer",date:todayIso(),fee:0};}
   else if(kind==="loan"){draft={kind:"loan",dir:"owed"};}
@@ -742,9 +804,10 @@ function drawSheet(){
     return;
   }
   var d=draft,edit=!!d.id,h="";
-  var title={snapshot:"وضعیت قبلی کل دارایی",cheque:"چک",asset:isAccount(d)?"حساب / محل پول":"دارایی",loan:"طلب یا بدهی",transaction:"جابه‌جایی پول"}[d.kind];
+  var title={export:"خروجی بازه زمانی",snapshot:"وضعیت قبلی کل دارایی",cheque:"چک",asset:isAccount(d)?"حساب / محل پول":"دارایی",loan:"طلب یا بدهی",transaction:"جابه‌جایی پول"}[d.kind];
   h+='<div class="sheet-head"><h2>'+(edit?"ویرایش ":"افزودن ")+title+'</h2><button class="x" data-close="1" aria-label="بستن">×</button></div>';
-  if(d.kind==="snapshot"){h+=dateField("date","تاریخ",d.date)+amountField("net","خالص کل دارایی در آن تاریخ (تومان)",d.net,"همه دارایی‌ها + طلب‌ها − بدهی‌ها، تقریبی هم کافی است.")+'<div class="note">برای مقایسه رشد استفاده می‌شود و روی موجودی فعلی اثری ندارد.</div>';}
+  if(d.kind==="export"){h+=exportSheetHtml(d);}
+  else if(d.kind==="snapshot"){h+=dateField("date","تاریخ",d.date)+amountField("net","خالص کل دارایی در آن تاریخ (تومان)",d.net,"همه دارایی‌ها + طلب‌ها − بدهی‌ها، تقریبی هم کافی است.")+'<div class="note">برای مقایسه رشد استفاده می‌شود و روی موجودی فعلی اثری ندارد.</div>';}
   else if(d.kind==="transaction"){h+=txSheet(d,edit);}
   else if(d.kind==="cheque"){
     h+='<div class="choice"><button type="button" data-dir="in" aria-pressed="'+(d.dir==="in")+'">دریافتی (دستمه)</button><button type="button" data-dir="out" aria-pressed="'+(d.dir==="out")+'">صادره (کشیدم)</button></div>';
@@ -767,6 +830,7 @@ function drawSheet(){
     h+='<div class="field"><span class="lab">موعد (اختیاری)</span><div class="choice"><button type="button" data-hasdue="0" aria-pressed="'+(!d.due)+'">بدون موعد</button><button type="button" data-hasdue="1" aria-pressed="'+(!!d.due)+'">تاریخ دارد</button></div></div>';
     if(d.due)h+=dateField("due","تاریخ موعد",d.due);
   }
+  if(d.kind==="export"){h+='<div class="btn-row"><button class="btn primary" data-act="do-export">دریافت فایل اکسل</button></div>';sheetRoot.innerHTML='<div class="scrim" data-close="1"><div class="sheet" role="dialog" aria-label="'+title+'">'+h+'</div></div>';return;}
   h+='<div class="field"><label for="f-note">یادداشت</label><textarea id="f-note">'+esc(d.note||"")+'</textarea></div>';
   h+='<div class="btn-row"><button class="btn primary" data-act="save">ذخیره</button>';
   if(edit&&d.kind==="cheque")h+='<button class="btn brass" data-act="ics-one">افزودن به تقویم</button>';
@@ -796,6 +860,7 @@ function readDate(id){
 function val(id){var el=document.getElementById("f-"+id);return el?el.value.trim():"";}
 function collect(){
   var d=draft;
+  if(d.kind==="export"){d.from=readDate("from");d.to=readDate("to");return;}
   if(d.kind==="snapshot"){d.date=readDate("date");d.net=parseNum(val("net"));d.manual=true;d.auto=false;}
   else if(d.kind==="transaction"){
     d.op=val("op");d.amount=parseNum(val("amount"));d.fee=parseNum(val("fee"))||0;d.date=readDate("date");d.purpose=val("purpose");
@@ -877,7 +942,7 @@ var tTimer=null;
 function toast(msg){var el=document.getElementById("toast");el.textContent=msg;el.hidden=false;clearTimeout(tTimer);tTimer=setTimeout(function(){el.hidden=true},3200);}
 var armedDelete=false;
 document.addEventListener("click",async function(e){
-  var el=e.target.closest("[data-tab],[data-act],[data-edit],[data-new],[data-filter],[data-dir],[data-status],[data-hasdue],[data-due-status],[data-close]");
+  var el=e.target.closest("[data-tab],[data-act],[data-edit],[data-new],[data-filter],[data-dir],[data-status],[data-hasdue],[data-preset],[data-due-status],[data-close]");
   if(!el)return;
   if(el.dataset.close&&e.target!==el&&!e.target.closest(".x"))return;
   if(el.dataset.close){sheetRoot.innerHTML="";draft=null;armedDelete=false;return;}
@@ -888,11 +953,14 @@ document.addEventListener("click",async function(e){
   if(el.dataset.dir){collect();draft.dir=el.dataset.dir;drawSheet();return;}
   if(el.dataset.status){collect();draft.status=el.dataset.status;if(draft.status==="passed"&&!draft.settledDate)draft.settledDate=todayIso();drawSheet();return;}
   if(el.dataset.dueStatus){var c=dueReviewCandidates()[0];if(!c)return;if(el.dataset.dueStatus==="transferred"||el.dataset.dueStatus==="passed"){openSheet(null,c);draft.status=el.dataset.dueStatus;if(draft.status==="passed")draft.settledDate=todayIso();drawSheet();}else await applyDueStatus(c,el.dataset.dueStatus);return;}
+  if(el.dataset.preset){var pp=rangePreset(el.dataset.preset);draft.from=pp.from;draft.to=pp.to;drawSheet();return;}
   if(el.dataset.hasdue){collect();draft.due=el.dataset.hasdue==="1"?(draft.due||todayIso()):null;drawSheet();return;}
   var a=el.dataset.act;
   if(a==="add"){var k=S.tab==="money"?"transaction":S.tab==="cheques"?"cheque":S.tab==="assets"?"asset":S.tab==="loans"?"loan":null;openSheet(k);return;}
   if(a==="new-account"){openSheet("account");return;}
   if(a==="add-snapshot"){openSheet("snapshot");return;}
+  if(a==="range-export"){openSheet("export");return;}
+  if(a==="do-export"){collect();var rf=draft.from<=draft.to?draft.from:draft.to,rt=draft.from<=draft.to?draft.to:draft.from;offerFile("daftar-"+rf+"_to_"+rt+".csv",rangeCsv(rf,rt),"خروجی بازه آماده شد.","text/csv");return;}
   if(a==="money-csv"){offerFile("daftar-money.csv",moneyCsv(),"خروجی گردش پول آماده شد.","text/csv");return;}
   if(a==="restore-tx"){collect();var restored=Object.assign({},draft,{cancelled:false});if(await saveItem(draft.id,restored)){sheetRoot.innerHTML="";draft=null;toast("تراکنش بازگردانی شد");}return;}
   if(a==="sample"){await addSample();return;}
