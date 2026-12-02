@@ -153,6 +153,8 @@ details.archive[open] summary{margin-bottom:8px}
 @media (prefers-reduced-motion:no-preference){.sheet{animation:up .22s ease-out}@keyframes up{from{transform:translateY(30px);opacity:.6}to{transform:none;opacity:1}}}
 .money-filters{padding:12px 14px;display:flex;flex-direction:column;gap:10px}.seg{flex-wrap:wrap}.row .amt{max-width:100%;overflow-wrap:anywhere;white-space:normal}
 @media(max-width:380px){.tab{font-size:10px}.tabbar-in{gap:1px}.row{gap:4px 8px}}
+.growth-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.growth-card{padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}.growth-card span{font-size:12px;color:var(--muted)}.growth-card b{font-size:16px;overflow-wrap:anywhere}.growth-card small{font-size:12px;color:var(--muted)}.muted-b{color:var(--muted);font-size:13px!important;font-weight:500}
+@media(max-width:380px){.growth-grid{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
@@ -209,6 +211,7 @@ async function saveItem(id,data){
   var err=candidate.kind==="transaction"?validateTransaction(candidate,id):validateLedgerChange(candidate,key);
   if(err){toast(err);return false;}
   S.items=Object.assign({},S.items);S.items[key]=candidate;
+  if(candidate.kind!=="snapshot")captureSnapshot();
   if(!localSave()){S.items=before;return false;}
   render();Sync.soon();return true;
 }
@@ -221,7 +224,7 @@ async function removeItem(id){
 async function saveSettings(){
   S.settings.updatedAt=Date.now();localSave();Sync.soon();
 }
-function initStore(){S.mode="local";localLoad();reconcileChequeAssets();localSave();render();Sync.start();}
+function initStore(){S.mode="local";localLoad();reconcileChequeAssets();captureSnapshot();localSave();render();Sync.start();}
 
 /* ---------- sync: encrypted secret gist on GitHub ---------- */
 var Sync=(function(){
@@ -274,6 +277,7 @@ var Sync=(function(){
       var remote=cfg.gist?await readGist(cfg.gist):null;
       var m=merge(remote);
       reconcileChequeAssets();
+      if(captureSnapshot())m.remote=true;
       if(m.local){localSave();}
       if(m.remote||!cfg.gist){
         var body={description:"دفتر سرمایه (رمزنگاری‌شده)",files:{}};body.files[FILE]={content:await seal({items:S.items,settings:S.settings,at:Date.now()})};
@@ -507,6 +511,7 @@ function viewHome(){
   var later=month.filter(function(c){return urgent.indexOf(c)<0});
   if(later.length)h+='<div class="list">'+later.map(chequeRow).join("")+'</div>';
   h+='</section>';
+  h+=growthSection();
   h+=allocation();
   return h;
 }
@@ -596,6 +601,74 @@ function renderTabs(){
   document.getElementById("tabs").innerHTML=t.map(function(x){return '<button class="tab" data-tab="'+x[0]+'"'+(S.tab===x[0]?' aria-current="page"':'')+'>'+ICONS[x[0]]+'<span>'+x[1]+'</span></button>'}).join("")+'<button class="fab" data-act="add" aria-label="افزودن">+</button>';
 }
 
+/* ---------- net worth history and growth ---------- */
+function snapshotNet(){var t=totals();return {net:t.net,assets:t.assets,recv:t.recv,pay:t.pay}}
+function snapshots(){return rawLive().filter(function(s){return s.kind==="snapshot"&&/^\d{4}-\d{2}-\d{2}$/.test(s.date||"")}).sort(function(a,b){return a.date.localeCompare(b.date)})}
+function hasMoneyData(){return rawLive().some(function(i){return i.kind!=="snapshot"})}
+function captureSnapshot(date){
+  date=date||todayIso();if(!hasMoneyData())return false;
+  var id="snap-"+date,old=S.items[id],v=snapshotNet();
+  if(old&&!old.deleted&&old.manual)return false;
+  if(old&&!old.deleted&&old.net===v.net&&old.assets===v.assets&&old.recv===v.recv&&old.pay===v.pay)return false;
+  S.items[id]=Object.assign({id:id,kind:"snapshot",date:date,auto:true,createdAt:(old&&old.createdAt)||Date.now(),updatedAt:Math.max(Date.now(),((old&&+old.updatedAt)||0)+1)},v);
+  return true;
+}
+function baselineFor(days,today){
+  today=today||todayIso();var list=snapshots().filter(function(s){return s.date<today});
+  if(!list.length)return null;
+  if(days==null)return list[0];
+  var start=addDaysIso(today,-days),cand=list.filter(function(s){return s.date<=start});
+  return cand.length?cand[cand.length-1]:null;
+}
+function flowBetween(from,to){
+  var r={income:0,expense:0,fee:0,net:0},conf=projectLedger().conflicts.map(function(c){return c.id});
+  activeTx().forEach(function(t){
+    if(conf.indexOf(t.id)>=0||!(t.date>from&&t.date<=to))return;
+    var fee=+t.fee||0;r.fee+=fee;
+    if(t.op==="income")r.income+=+t.amount;
+    if(t.op==="expense")r.expense+=+t.amount;
+  });
+  r.net=r.income-r.expense-r.fee;return r;
+}
+function growthFor(days,today){
+  today=today||todayIso();var base=baselineFor(days,today);if(!base)return null;
+  var cur=snapshotNet(),change=cur.net-base.net,flow=flowBetween(base.date,today);
+  return {base:base,current:cur,change:change,pct:base.net>0?change/base.net*100:null,flow:flow,valueChange:change-flow.net};
+}
+function sparkline(points){
+  if(points.length<2)return "";
+  var vals=points.map(function(p){return p.net}),min=Math.min.apply(null,vals),max=Math.max.apply(null,vals),span=max-min||1,w=300,h=64;
+  var pts=points.map(function(p,i){return (i/(points.length-1)*w).toFixed(1)+","+(h-4-(p.net-min)/span*(h-8)).toFixed(1)}).join(" ");
+  var up=vals[vals.length-1]>=vals[0];
+  return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none" style="width:100%;height:64px;display:block" aria-label="روند خالص دارایی"><polyline fill="none" stroke="var('+(up?'--good':'--bad')+')" stroke-width="2.5" stroke-linejoin="round" points="'+pts+'"/></svg>';
+}
+function signedShort(n){return (n>0?"+":n<0?"−":"")+shortMoney(Math.abs(n))}
+function growthCard(label,g){
+  if(!g)return '<div class="card growth-card"><span>'+label+'</span><b class="muted-b">سابقه کافی نیست</b></div>';
+  var cls=g.change>0?"in":g.change<0?"out":"";
+  return '<div class="card growth-card"><span>'+label+'</span><b class="num '+cls+'">'+esc(signedShort(g.change))+'</b><small class="num">'+(g.pct==null?"درصد قابل محاسبه نیست":(g.pct>=0?"+":"−")+"٪"+trim(Math.abs(g.pct)))+'</small></div>';
+}
+function growthSection(today){
+  today=today||todayIso();var list=snapshots(),cur=snapshotNet();
+  var h='<section class="section" id="growth"><div class="section-head"><h2>رشد دارایی</h2><button class="btn" data-act="add-snapshot">ثبت وضعیت قبلی</button></div>';
+  if(!list.filter(function(s){return s.date<today}).length){
+    return h+'<div class="card empty"><b>از امروز روند دارایی ثبت می‌شود</b><span>هر روز که برنامه را باز کنی یا چیزی ثبت کنی، خالص دارایی همان روز ذخیره می‌شود. اگر می‌دانی قبلاً کل پولت چقدر بوده، «ثبت وضعیت قبلی» را بزن تا رشد از همان تاریخ حساب شود.</span></div></section>';
+  }
+  var pts=list.filter(function(s){return s.date<today}).concat([{date:today,net:cur.net}]).slice(-90);
+  var all=growthFor(null,today),m=growthFor(30,today),y=growthFor(365,today);
+  h+='<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:8px">'+sparkline(pts)+'<div class="note">از '+faDate(all.base.date)+' تا امروز: '+esc(shortMoney(all.base.net))+' ← '+esc(shortMoney(cur.net))+'</div></div>';
+  h+='<div class="flow growth-grid">'+growthCard("۳۰ روز اخیر",m)+growthCard("یک سال اخیر",y)+growthCard("از شروع ثبت",all)+'</div>';
+  h+='<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:4px"><b>رشد از کجا آمده؟ (از شروع ثبت)</b>'+
+     '<div class="note">درآمد ثبت‌شده: <b class="num in">'+esc(shortMoney(all.flow.income))+'</b> · هزینه و کارمزد: <b class="num out">'+esc(shortMoney(all.flow.expense+all.flow.fee))+'</b></div>'+
+     '<div class="note">پس‌انداز خالص از درآمد و هزینه: <b class="num">'+esc(signedShort(all.flow.net))+'</b></div>'+
+     '<div class="note">تغییر ارزش دارایی‌ها و موارد دیگر (مثل بالا رفتن قیمت طلا یا ارز، اصلاح دستی موجودی): <b class="num">'+esc(signedShort(all.valueChange))+'</b></div>'+
+     '<div class="note">انتقال بین حساب‌های خودت و قرض دادن یا گرفتن، رشد حساب نمی‌شوند.</div></div>';
+  var hist=list.slice().reverse().slice(0,12);
+  h+='<details class="archive"><summary>تاریخچه خالص دارایی ('+fa(list.length)+')</summary><div class="list">'+hist.map(function(s){return '<button class="row" data-edit="'+esc(s.id)+'"><span class="t">'+esc(faDate(s.date))+(s.manual?' <span class="chip brass">دستی</span>':'')+'</span><span class="amt num">'+money(s.net)+'</span></button>'}).join("")+'</div></details>';
+  return h+'</section>';
+}
+/* ---------- end growth ---------- */
+
 /* ---------- money UI ---------- */
 var moneyFilters={search:"",month:"",account:"",op:""};
 function selectField(id,label,options,value,placeholder){
@@ -656,6 +729,7 @@ function openSheet(kind,item){
   else if(kind==="cheque"){draft={kind:"cheque",dir:"in",status:"pending",due:todayIso()};}
   else if(kind==="asset"){draft={kind:"asset",type:"cash"};}
   else if(kind==="account"){draft={kind:"asset",type:"bank",isAccount:true,value:0};}
+  else if(kind==="snapshot"){draft={kind:"snapshot",date:addDaysIso(todayIso(),-30),manual:true};}
   else if(kind==="transaction"){draft={kind:"transaction",op:"transfer",date:todayIso(),fee:0};}
   else if(kind==="loan"){draft={kind:"loan",dir:"owed"};}
   else {draft=null;}
@@ -668,9 +742,10 @@ function drawSheet(){
     return;
   }
   var d=draft,edit=!!d.id,h="";
-  var title={cheque:"چک",asset:isAccount(d)?"حساب / محل پول":"دارایی",loan:"طلب یا بدهی",transaction:"جابه‌جایی پول"}[d.kind];
+  var title={snapshot:"وضعیت قبلی کل دارایی",cheque:"چک",asset:isAccount(d)?"حساب / محل پول":"دارایی",loan:"طلب یا بدهی",transaction:"جابه‌جایی پول"}[d.kind];
   h+='<div class="sheet-head"><h2>'+(edit?"ویرایش ":"افزودن ")+title+'</h2><button class="x" data-close="1" aria-label="بستن">×</button></div>';
-  if(d.kind==="transaction"){h+=txSheet(d,edit);}
+  if(d.kind==="snapshot"){h+=dateField("date","تاریخ",d.date)+amountField("net","خالص کل دارایی در آن تاریخ (تومان)",d.net,"همه دارایی‌ها + طلب‌ها − بدهی‌ها، تقریبی هم کافی است.")+'<div class="note">برای مقایسه رشد استفاده می‌شود و روی موجودی فعلی اثری ندارد.</div>';}
+  else if(d.kind==="transaction"){h+=txSheet(d,edit);}
   else if(d.kind==="cheque"){
     h+='<div class="choice"><button type="button" data-dir="in" aria-pressed="'+(d.dir==="in")+'">دریافتی (دستمه)</button><button type="button" data-dir="out" aria-pressed="'+(d.dir==="out")+'">صادره (کشیدم)</button></div>';
     h+=field("party",d.dir==="in"?"از طرف":"در وجه","text",d.party);
@@ -708,7 +783,7 @@ function amountField(id,label,val,hint){
 }
 function dateField(id,label,iso){
   var j=jFromIso(iso||todayIso()),ty=jFromIso(todayIso())[0];
-  var years="";for(var y=ty-3;y<=ty+5;y++)years+='<option value="'+y+'"'+(y===j[0]?" selected":"")+'>'+fa(y)+'</option>';
+  var years="";for(var y=ty-10;y<=ty+5;y++)years+='<option value="'+y+'"'+(y===j[0]?" selected":"")+'>'+fa(y)+'</option>';
   var months=MONTHS.map(function(m,i){return '<option value="'+(i+1)+'"'+(i+1===j[1]?" selected":"")+'>'+m+'</option>'}).join("");
   var len=jMonthLen(j[0],j[1]),days="";for(var d=1;d<=len;d++)days+='<option value="'+d+'"'+(d===j[2]?" selected":"")+'>'+fa(d)+'</option>';
   return '<div class="field"><span class="lab">'+label+'</span><div class="date3"><select id="f-'+id+'-d" aria-label="روز">'+days+'</select><select id="f-'+id+'-m" aria-label="ماه">'+months+'</select><select id="f-'+id+'-y" aria-label="سال">'+years+'</select></div><span class="hint" id="f-'+id+'-hint">'+dueHint(iso||todayIso())+'</span></div>';
@@ -721,7 +796,8 @@ function readDate(id){
 function val(id){var el=document.getElementById("f-"+id);return el?el.value.trim():"";}
 function collect(){
   var d=draft;
-  if(d.kind==="transaction"){
+  if(d.kind==="snapshot"){d.date=readDate("date");d.net=parseNum(val("net"));d.manual=true;d.auto=false;}
+  else if(d.kind==="transaction"){
     d.op=val("op");d.amount=parseNum(val("amount"));d.fee=parseNum(val("fee"))||0;d.date=readDate("date");d.purpose=val("purpose");
     d.from=["transfer","expense","lend","repay"].indexOf(d.op)>=0?val("from"):"";d.to=["transfer","income","borrow","collect"].indexOf(d.op)>=0?val("to"):"";
     d.loanId=(d.op==="repay"||d.op==="collect")?val("loanId"):"";
@@ -734,6 +810,7 @@ function collect(){
 }
 function validate(){
   var d=draft;
+  if(d.kind==="snapshot"){if(!Number.isSafeInteger(d.net))return "مبلغ خالص دارایی را وارد کن.";if(d.date>=todayIso())return "تاریخ باید قبل از امروز باشد.";if(!d.id&&S.items["snap-"+d.date]&&!S.items["snap-"+d.date].deleted)return "برای این تاریخ قبلاً وضعیت ثبت شده؛ همان را ویرایش کن.";return null;}
   if(d.kind==="transaction")return validateTransaction(d,d.id);
   if(d.kind==="cheque"&&!d.party)return "نام طرف حساب رو بنویس.";
   if(d.kind==="cheque"&&d.status==="passed"&&!d.settlementAccount&&!(d.id&&S.items[d.id]&&S.items[d.id].status==="passed"&&!S.items[d.id].settlementAccount))return "حساب واریز یا برداشت چک را انتخاب کن.";
@@ -815,11 +892,12 @@ document.addEventListener("click",async function(e){
   var a=el.dataset.act;
   if(a==="add"){var k=S.tab==="money"?"transaction":S.tab==="cheques"?"cheque":S.tab==="assets"?"asset":S.tab==="loans"?"loan":null;openSheet(k);return;}
   if(a==="new-account"){openSheet("account");return;}
+  if(a==="add-snapshot"){openSheet("snapshot");return;}
   if(a==="money-csv"){offerFile("daftar-money.csv",moneyCsv(),"خروجی گردش پول آماده شد.","text/csv");return;}
   if(a==="restore-tx"){collect();var restored=Object.assign({},draft,{cancelled:false});if(await saveItem(draft.id,restored)){sheetRoot.innerHTML="";draft=null;toast("تراکنش بازگردانی شد");}return;}
   if(a==="sample"){await addSample();return;}
   if(a==="clear-sample"){await clearSample();return;}
-  if(a==="save"){collect();var err=validate();if(err){toast(err);return;}var d=Object.assign({},draft),id=d.id;delete d.id;
+  if(a==="save"){collect();var err=validate();if(err){toast(err);return;}var d=Object.assign({},draft),id=d.id;delete d.id;if(d.kind==="snapshot"&&!id)id="snap-"+d.date;
     Object.keys(d).forEach(function(k){if(d[k]===undefined)delete d[k]});
     var ok=await saveItem(id,d);if(ok){sheetRoot.innerHTML="";draft=null;toast("ذخیره شد");}return;}
   if(a==="delete"){if(!armedDelete){armedDelete=true;el.classList.add("armed");el.textContent="برای حذف دوباره بزن";return;}
